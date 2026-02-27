@@ -1,5 +1,4 @@
 import { NextRequest, NextResponse } from "next/server";
-import path from "path";
 
 export interface ParsedTrade {
   symbol: string;
@@ -26,116 +25,115 @@ interface Aggregate {
   comm: number;
 }
 
+/**
+ * pdf-parse v1 outputs every table cell on its own line.
+ * Layout around an order row (relative to the exchange "-" line at index i):
+ *   i-3 → symbol
+ *   i-2 → trade date/time  e.g. "2025-03-28, 09:58:03"
+ *   i-1 → settle date
+ *   i   → exchange  ("-" = parent/aggregate row, others = individual fills)
+ *   i+1 → type  ("BUY" | "SELL")
+ *
+ * Total aggregate rows look like:
+ *   "Total SYMBOL (Bought)"   or   "Total SYMBOL (Sold)"
+ *   [qty]
+ *   [avgPrice]
+ *   [proceeds]
+ *   [comm]
+ *   [fee]
+ */
 function parseIBKRText(rawText: string): ParsedTrade[] {
-  // Normalise: collapse multiple spaces to one, split into lines, trim each
+  // Trim each line; drop blanks
   const lines = rawText
     .split("\n")
-    .map((l) => l.replace(/\s+/g, " ").trim())
-    .filter(Boolean);
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
 
   const buyData = new Map<string, Aggregate>();
   const sellData = new Map<string, Aggregate>();
   const firstBuyDate = new Map<string, string>();
   const lastSellDate = new Map<string, string>();
 
-  /**
-   * Matches the aggregated/parent order rows where the exchange column is "-".
-   * e.g. "U14780589 ACTG 2024-05-06, 10:43:44 2024-05-08 - BUY 10 5.1600 -51.60 ..."
-   *
-   * Group 1 → symbol
-   * Group 2 → YYYY-MM-DD date
-   * Group 3 → BUY | SELL
-   */
-  const orderLineRe =
-    /U\w+\s+(\w+)\s+(\d{4}-\d{2}-\d{2}),\s+\d{2}:\d{2}:\d{2}\s+\S+\s+-\s+(BUY|SELL)\s/;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
 
-  /**
-   * "Total ACTG (Bought) 10 5.1600 -51.60 -0.35 0.00"
-   * G1=symbol  G2=qty  G3=avgPrice  G4=proceeds  G5=comm
-   */
-  const totalBoughtRe =
-    /Total\s+(\w+)\s+\(Bought\)\s+([\d.]+)\s+([\d.]+)\s+(-?[\d.]+)\s+(-?[\d.]+)/;
+    // ── Total SYMBOL (Bought) ─────────────────────────────────────────────
+    const bm = line.match(/^Total\s+(\w+)\s+\(Bought\)$/);
+    if (bm && i + 4 < lines.length) {
+      const symbol = bm[1];
+      const qty = parseFloat(lines[i + 1]);
+      const avgPrice = parseFloat(lines[i + 2]);
+      const proceeds = parseFloat(lines[i + 3]);
+      const comm = parseFloat(lines[i + 4]);
 
-  /**
-   * "Total ACTG (Sold) -10 4.7420 47.42 -0.35 0.00"
-   * G1=symbol  G2=qty(neg)  G3=avgPrice  G4=proceeds  G5=comm
-   */
-  const totalSoldRe =
-    /Total\s+(\w+)\s+\(Sold\)\s+(-[\d.]+)\s+([\d.]+)\s+([\d.]+)\s+(-?[\d.]+)/;
-
-  for (const line of lines) {
-    // ── individual order rows (to harvest first/last dates) ──────────────────
-    const om = line.match(orderLineRe);
-    if (om) {
-      const [, symbol, date, type] = om;
-      if (type === "BUY") {
-        if (!firstBuyDate.has(symbol)) firstBuyDate.set(symbol, date);
-      } else {
-        lastSellDate.set(symbol, date);
+      if (!isNaN(qty) && !isNaN(avgPrice)) {
+        const ex = buyData.get(symbol);
+        if (ex) {
+          const tq = ex.qty + qty;
+          const tp = ex.proceeds + proceeds;
+          buyData.set(symbol, {
+            qty: tq,
+            avgPrice: Math.abs(tp) / tq,
+            proceeds: tp,
+            comm: ex.comm + comm,
+          });
+        } else {
+          buyData.set(symbol, { qty, avgPrice, proceeds, comm });
+        }
       }
       continue;
     }
 
-    // ── Total (Bought) ───────────────────────────────────────────────────────
-    const bm = line.match(totalBoughtRe);
-    if (bm) {
-      const [, symbol, qty, avgPrice, proceeds, comm] = bm;
-      // Accumulate in case the symbol appears across multiple pages
-      const existing = buyData.get(symbol);
-      const newQty = parseFloat(qty);
-      const newProceeds = parseFloat(proceeds);
-      const newComm = parseFloat(comm);
-      if (existing) {
-        const totalQty = existing.qty + newQty;
-        const totalProceeds = existing.proceeds + newProceeds;
-        buyData.set(symbol, {
-          qty: totalQty,
-          avgPrice: Math.abs(totalProceeds) / totalQty,
-          proceeds: totalProceeds,
-          comm: existing.comm + newComm,
-        });
-      } else {
-        buyData.set(symbol, {
-          qty: newQty,
-          avgPrice: parseFloat(avgPrice),
-          proceeds: newProceeds,
-          comm: newComm,
-        });
+    // ── Total SYMBOL (Sold) ───────────────────────────────────────────────
+    const sm = line.match(/^Total\s+(\w+)\s+\(Sold\)$/);
+    if (sm && i + 4 < lines.length) {
+      const symbol = sm[1];
+      const qty = Math.abs(parseFloat(lines[i + 1]));
+      const avgPrice = parseFloat(lines[i + 2]);
+      const proceeds = parseFloat(lines[i + 3]);
+      const comm = parseFloat(lines[i + 4]);
+
+      if (!isNaN(qty) && !isNaN(avgPrice)) {
+        const ex = sellData.get(symbol);
+        if (ex) {
+          const tq = ex.qty + qty;
+          const tp = ex.proceeds + proceeds;
+          sellData.set(symbol, {
+            qty: tq,
+            avgPrice: tp / tq,
+            proceeds: tp,
+            comm: ex.comm + comm,
+          });
+        } else {
+          sellData.set(symbol, { qty, avgPrice, proceeds, comm });
+        }
       }
       continue;
     }
 
-    // ── Total (Sold) ─────────────────────────────────────────────────────────
-    const sm = line.match(totalSoldRe);
-    if (sm) {
-      const [, symbol, qty, avgPrice, proceeds, comm] = sm;
-      const existing = sellData.get(symbol);
-      const newQty = Math.abs(parseFloat(qty));
-      const newProceeds = parseFloat(proceeds);
-      const newComm = parseFloat(comm);
-      if (existing) {
-        const totalQty = existing.qty + newQty;
-        const totalProceeds = existing.proceeds + newProceeds;
-        sellData.set(symbol, {
-          qty: totalQty,
-          avgPrice: totalProceeds / totalQty,
-          proceeds: totalProceeds,
-          comm: existing.comm + newComm,
-        });
-      } else {
-        sellData.set(symbol, {
-          qty: newQty,
-          avgPrice: parseFloat(avgPrice),
-          proceeds: newProceeds,
-          comm: newComm,
-        });
+    // ── Individual parent order rows (exchange = "-") → harvest dates ─────
+    // Only look at "-" rows so we get the aggregated order, not individual fills
+    if (line === "-" && i >= 3 && i + 1 < lines.length) {
+      const type = lines[i + 1];
+      if (type === "BUY" || type === "SELL") {
+        const symbol = lines[i - 3];
+        const dateMatch = lines[i - 2].match(/^(\d{4}-\d{2}-\d{2}),/);
+        // Guard: symbol must start with an uppercase letter
+        if (dateMatch && symbol && /^[A-Z]/.test(symbol)) {
+          const date = dateMatch[1];
+          if (type === "BUY") {
+            if (!firstBuyDate.has(symbol)) firstBuyDate.set(symbol, date);
+          } else {
+            lastSellDate.set(symbol, date);
+          }
+        }
       }
     }
   }
 
   const trades: ParsedTrade[] = [];
 
-  for (const [symbol, buy] of buyData) {
+  for (const [symbol, buy] of Array.from(buyData)) {
     const sell = sellData.get(symbol);
     const entryDate = firstBuyDate.get(symbol);
     if (!entryDate) continue;
@@ -146,13 +144,11 @@ function parseIBKRText(rawText: string): ParsedTrade[] {
       (Math.abs(buy.comm) + (sell ? Math.abs(sell.comm) : 0)).toFixed(2)
     );
 
-    // Gross P&L = sell proceeds + buy proceeds (buy proceeds are negative)
     const grossPnl =
       sell !== undefined
         ? parseFloat((sell.proceeds + buy.proceeds).toFixed(2))
         : null;
 
-    // Net P&L = gross − fees  (matches app formula: (exit−entry)×qty − fees)
     const netPnl =
       grossPnl !== null
         ? parseFloat((grossPnl - totalFees).toFixed(2))
@@ -163,8 +159,7 @@ function parseIBKRText(rawText: string): ParsedTrade[] {
         ? parseFloat(((netPnl / Math.abs(buy.proceeds)) * 100).toFixed(2))
         : null;
 
-    const exitDate =
-      isClosed ? (lastSellDate.get(symbol) ?? null) : null;
+    const exitDate = isClosed ? (lastSellDate.get(symbol) ?? null) : null;
 
     trades.push({
       symbol,
@@ -197,27 +192,21 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "No file provided." }, { status: 400 });
     }
     if (file.type !== "application/pdf") {
-      return NextResponse.json({ error: "File must be a PDF." }, { status: 400 });
+      return NextResponse.json(
+        { error: "File must be a PDF." },
+        { status: 400 }
+      );
     }
 
     const buffer = Buffer.from(await file.arrayBuffer());
 
-    // pdf-parse v2 uses a class-based API: new PDFParse({ data }) → .getText()
-    // We import the CJS build directly so Next.js doesn't bundle it (serverExternalPackages)
+    // pdf-parse v1 — simple functional API, no worker needed (uses pdfjs-dist v2 inline)
+    // serverExternalPackages prevents Next.js from bundling it, avoiding the
+    // !module.parent test-file issue in pdf-parse's index.js
     // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { PDFParse } = require("pdf-parse");
-
-    // pdfjs-dist v5 requires an explicit worker path in Node.js — without this it
-    // throws "Cannot find module './pdf.worker.mjs'" when running inside Next.js
-    const workerSrc = path.join(
-      process.cwd(),
-      "node_modules/pdfjs-dist/build/pdf.worker.mjs"
-    );
-    PDFParse.setWorker(`file://${workerSrc}`);
-
-    const parser = new PDFParse({ data: buffer });
-    const textResult = await parser.getText();
-    const rawText: string = textResult?.text ?? "";
+    const pdfParse = require("pdf-parse/lib/pdf-parse.js");
+    const pdfData = await pdfParse(buffer);
+    const rawText: string = pdfData?.text ?? "";
 
     if (!rawText) {
       return NextResponse.json(
@@ -233,7 +222,6 @@ export async function POST(request: NextRequest) {
         {
           error:
             "No trades found. Please ensure this is an IBKR Trade Confirmation Report (Stocks section).",
-          debug_lines: pdfData.text.split("\n").slice(0, 30),
         },
         { status: 422 }
       );
